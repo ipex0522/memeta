@@ -119,7 +119,10 @@ class RetrieveUiTests(unittest.TestCase):
         with patch.object(main.tk, "Toplevel"), patch.object(main.ttk, "Label"), \
              patch.object(main.ttk, "Button"), patch.object(main, "ScrolledText") as widget:
             main.MemetaApp.show_retrieve_details(app, "完了", "概要", ["資材A / 原因A", "資材B / 原因B"])
-        widget.return_value.insert.assert_called_once_with("1.0", "資材A / 原因A\n\n資材B / 原因B")
+        rendered = "".join(call.args[1] for call in widget.return_value.insert.call_args_list)
+        self.assertIn("資材A / 原因A", rendered)
+        self.assertIn("資材B / 原因B", rendered)
+        self.assertTrue(widget.return_value.tag_configure.called)
         widget.return_value.configure.assert_called_once_with(state="disabled")
 
     def test_cancel_does_not_label_unattempted_orgs_as_errors(self):

@@ -389,13 +389,16 @@ def _unique_normalized(values: list[str], official_map: dict[str, str] | None) -
 
 def generate_custom_package_xml(target_org: str, wildcard_types: list[str], individual_types: list[str], *,
                                 api_version: str = "60.0", official_map: dict[str, str] | None = None,
-                                output_path: str | Path | None = None) -> tuple[bool, str]:
+                                output_path: str | Path | None = None,
+                                progress_callback: Any = None) -> tuple[bool, str]:
     """編集されたタイプ一覧から、組織別 package.xml を生成する。"""
     wildcard = _unique_normalized(wildcard_types, official_map)
     individual = _unique_normalized(individual_types, official_map)
     if not wildcard and not individual:
         return False, "作成対象のメタデータタイプを1つ以上指定してください。"
 
+    if progress_callback:
+        progress_callback("Salesforce CLI 互換性を検査中...")
     checked, compatible, unsupported, unavailable, check_message = validate_retrieve_metadata_types(
         target_org, wildcard + individual, api_version
     )
@@ -431,7 +434,9 @@ def generate_custom_package_xml(target_org: str, wildcard_types: list[str], indi
         ET.SubElement(types, f"{{{NAMESPACE}}}members").text = "*"
         ET.SubElement(types, f"{{{NAMESPACE}}}name").text = metadata_type
     added_individual = 0
-    for metadata_type in individual:
+    for index, metadata_type in enumerate(individual, start=1):
+        if progress_callback:
+            progress_callback(f"固有名をスキャン中 ({index}/{len(individual)}): {metadata_type}")
         success, members, message = fetch_individual_metadata_items(target_org, metadata_type, api_version)
         if not success:
             warnings.append(f"{metadata_type}: 個別名を取得できなかったため、この型を省略しました。{message}")
@@ -449,6 +454,8 @@ def generate_custom_package_xml(target_org: str, wildcard_types: list[str], indi
     ET.SubElement(package, f"{{{NAMESPACE}}}version").text = api_version or "60.0"
 
     destination = Path(output_path) if output_path else ROOT_DIR / "data" / target_org / "package.xml"
+    if progress_callback:
+        progress_callback("package.xml を保存中...")
     destination = destination.resolve()
     destination.parent.mkdir(parents=True, exist_ok=True)
     pretty = minidom.parseString(ET.tostring(package, encoding="utf-8")).toprettyxml(indent="  ", encoding="utf-8")

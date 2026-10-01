@@ -12,11 +12,13 @@ from typing import Any
 import config_manager
 import metadata_fetcher
 import package_generator
+from power_management import prevent_idle_sleep
+from ui_helpers import DialogProgress, LOG_COLORS, LOG_LABELS, configure_log_tags, insert_details, log_level
 
 FONT_FAMILY = "BIZ UDPGothic"
 BLUE = "#1589EE"
 RED = "#D83A3A"
-LOG_BG = "#2D2D2D"
+LOG_BG = "#F8FAFC"
 
 
 def split_types(value: str) -> list[str]:
@@ -33,9 +35,10 @@ class MemetaApp(tk.Tk):
         self.app_config = config_manager.load_config()
         self.cancel_event = threading.Event()
         self.retrieve_running = False
+        self.package_running = False
         config_manager.clean_temp_dir()
         self._build_widgets()
-        self.refresh_status()
+        self.reload_config()
         self.log("Memeta を起動しました。")
         self.protocol("WM_DELETE_WINDOW", self.on_close)
 
@@ -51,16 +54,8 @@ class MemetaApp(tk.Tk):
         ttk.Label(main, text="Memeta", font=(FONT_FAMILY, 24, "bold"), foreground=BLUE).pack(pady=(0, 0))
         ttk.Label(main, text="Salesforce 資材管理ツール", font=(FONT_FAMILY, 10, "italic")).pack(pady=(0, 10))
 
-        status = ttk.LabelFrame(main, text=" 現在の設定ステータス ", padding=12)
-        status.pack(fill="x", pady=(0, 10))
-        select_row = ttk.Frame(status)
-        select_row.pack(fill="x")
-        ttk.Label(select_row, text="接続環境 (Target Org):", font=(FONT_FAMILY, 10, "bold")).pack(side="left", padx=(0, 10))
-        self.org_combo = ttk.Combobox(select_row, state="readonly", width=28)
-        self.org_combo.pack(side="left", fill="x", expand=True)
-        self.org_combo.bind("<<ComboboxSelected>>", self.on_org_selected)
-        self.status_label = ttk.Label(status, text="API バージョン: 未設定")
-        self.status_label.pack(anchor="w", pady=(6, 0))
+        ttk.Label(main, text="対象環境は package.xml 作成・メタデータ取得の各画面で選択します。",
+                  foreground="#64748B").pack(pady=(0, 10))
 
         actions = ttk.Frame(main)
         actions.pack(fill="x", pady=(0, 10))
@@ -88,9 +83,17 @@ class MemetaApp(tk.Tk):
 
         self.log_frame = ttk.LabelFrame(main, text=" 実行ログ（選択してコピー可能） ", padding=10)
         self.log_frame.pack(fill="both", expand=True)
-        self.log_area = ScrolledText(self.log_frame, wrap="word", font=(FONT_FAMILY, 9), bg=LOG_BG,
-                                     fg="#F1F1F1", insertbackground="white", state="disabled")
+        log_toolbar = ttk.Frame(self.log_frame)
+        log_toolbar.pack(fill="x", pady=(0, 6))
+        for level in ("info", "progress", "success", "warning", "error"):
+            ttk.Label(log_toolbar, text=LOG_LABELS[level], foreground=LOG_COLORS[level]).pack(side="left", padx=(0, 12))
+        self.auto_scroll = tk.BooleanVar(value=True)
+        ttk.Checkbutton(log_toolbar, text="自動スクロール", variable=self.auto_scroll).pack(side="right")
+        self.log_area = ScrolledText(self.log_frame, wrap="word", font=(FONT_FAMILY, 10), bg=LOG_BG,
+                                     fg=LOG_COLORS["info"], insertbackground="#334155", state="disabled",
+                                     padx=10, pady=8, spacing1=3, spacing3=7)
         self.log_area.pack(fill="both", expand=True)
+        configure_log_tags(self.log_area, FONT_FAMILY)
         menu = tk.Menu(self.log_area, tearoff=0, font=(FONT_FAMILY, 10))
         menu.add_command(label="コピー", command=self.copy_log_selection)
         menu.add_command(label="すべて選択", command=self.select_all_log)
@@ -99,15 +102,19 @@ class MemetaApp(tk.Tk):
         self.log_area.bind("<Button-2>", self.show_context_menu)
 
     # ---- 共通 UI ----
-    def log(self, message: str) -> None:
+    def log(self, message: str, level: str | None = None) -> None:
         if threading.current_thread() is not threading.main_thread():
-            self.after(0, self.log, message)
+            self.after(0, self.log, message, level)
             return
+        level = level if level in LOG_COLORS else log_level(message)
         timestamp = dt.datetime.now().strftime("[%Y-%m-%d %H:%M:%S] ")
         self.log_area.configure(state="normal")
-        self.log_area.insert("end", f"{timestamp}{message}\n")
+        self.log_area.insert("end", timestamp, ("timestamp",))
+        self.log_area.insert("end", f"[{LOG_LABELS[level]}] ", (level, "heading"))
+        self.log_area.insert("end", f"{message}\n", (level,))
         self.log_area.configure(state="disabled")
-        self.log_area.see("end")
+        if self.auto_scroll.get():
+            self.log_area.see("end")
 
     def show_context_menu(self, event: tk.Event) -> None:
         self.log_context_menu.tk_popup(event.x_root, event.y_root)
@@ -124,42 +131,14 @@ class MemetaApp(tk.Tk):
         self.log_area.tag_add(tk.SEL, "1.0", "end")
         self.log_area.focus_set()
 
-    def refresh_status(self) -> None:
+    def reload_config(self) -> None:
         self.app_config = config_manager.load_config()
-        orgs = self.app_config.get("orgs", {})
-        aliases = sorted(orgs)
-        self.org_combo.configure(values=aliases)
-        current = self.app_config.get("current_org", "")
-        if current not in orgs:
-            current = aliases[0] if aliases else ""
-            if current:
-                self.app_config = config_manager.set_current_org(current)
-        self.org_combo.set(current if current else "未設定")
-        org = orgs.get(current, {})
-        if org:
-            includes = org.get("include_types", [])
-            excludes = org.get("exclude_types", [])
-            include_text = f"対象: {len(includes)} 種" if includes else "対象: 全タイプ"
-            self.status_label.configure(text=f"API バージョン: {org.get('api_version', '60.0')}    {include_text}    除外: {len(excludes)} 種")
-        else:
-            self.status_label.configure(text="API バージョン: 未設定")
-
-    def on_org_selected(self, _event: tk.Event | None = None) -> None:
-        alias = self.org_combo.get()
-        if alias and alias != "未設定":
-            try:
-                self.app_config = config_manager.set_current_org(alias)
-                self.refresh_status()
-                self.log(f"アクティブな接続環境を '{alias}' に変更しました。")
-            except (OSError, ValueError) as error:
-                messagebox.showerror("設定エラー", str(error))
 
     def set_main_actions_enabled(self, enabled: bool) -> None:
         state = "normal" if enabled else "disabled"
         self.config_button.configure(state=state)
         self.package_button.configure(state=state)
         self.retrieve_button.configure(state=state)
-        self.org_combo.configure(state="readonly" if enabled else "disabled")
 
     def show_progress(self, text: str, *, indeterminate: bool = True) -> None:
         self.progress_label.configure(text=text)
@@ -181,8 +160,8 @@ class MemetaApp(tk.Tk):
     def open_config_window(self) -> None:
         dialog = tk.Toplevel(self)
         dialog.title("設定・接続環境の管理")
-        dialog.geometry("660x710")
-        dialog.minsize(600, 600)
+        dialog.geometry("660x600")
+        dialog.minsize(600, 570)
         dialog.transient(self)
         dialog.grab_set()
         auth_in_progress = False
@@ -208,26 +187,17 @@ class MemetaApp(tk.Tk):
         ttk.Label(existing, text="API バージョン").grid(row=1, column=0, sticky="w", pady=3)
         existing_api = ttk.Entry(existing)
         existing_api.grid(row=1, column=1, sticky="ew", padx=(10, 0), pady=3)
-        ttk.Label(existing, text="対象タイプ（空欄=全タイプ）").grid(row=2, column=0, sticky="nw", pady=3)
-        existing_include = ScrolledText(existing, height=4, font=(FONT_FAMILY, 9))
-        existing_include.grid(row=2, column=1, sticky="ew", padx=(10, 0), pady=3)
-        ttk.Label(existing, text="除外タイプ").grid(row=3, column=0, sticky="nw", pady=3)
-        existing_exclude = ScrolledText(existing, height=4, font=(FONT_FAMILY, 9))
-        existing_exclude.grid(row=3, column=1, sticky="ew", padx=(10, 0), pady=3)
+        ttk.Label(existing, text="取得するメタデータタイプは package.xml 作成画面で指定します。",
+                  foreground="#64748B").grid(row=2, column=0, columnspan=2, sticky="w", pady=(6, 0))
 
         def load_existing(_event: tk.Event | None = None) -> None:
             alias = existing_alias.get()
             org = self.app_config.get("orgs", {}).get(alias)
-            for widget in (existing_api, existing_include, existing_exclude):
-                widget.configure(state="normal")
+            existing_api.configure(state="normal")
             existing_api.delete(0, "end")
-            existing_include.delete("1.0", "end")
-            existing_exclude.delete("1.0", "end")
             if not org:
                 return
             existing_api.insert(0, org.get("api_version", "60.0"))
-            existing_include.insert("1.0", "\n".join(org.get("include_types", [])))
-            existing_exclude.insert("1.0", "\n".join(org.get("exclude_types", [])))
 
         def save_existing() -> None:
             alias = existing_alias.get()
@@ -236,10 +206,8 @@ class MemetaApp(tk.Tk):
             try:
                 self.app_config = config_manager.update_org_settings(
                     alias, api_version=existing_api.get(),
-                    include_types=split_types(existing_include.get("1.0", "end")),
-                    exclude_types=split_types(existing_exclude.get("1.0", "end")),
                 )
-                self.refresh_status()
+                self.reload_config()
                 self.log(f"環境 '{alias}' の設定を保存しました。")
                 messagebox.showinfo("設定保存", f"環境 '{alias}' の設定を保存しました。", parent=dialog)
             except (OSError, ValueError) as error:
@@ -253,7 +221,7 @@ class MemetaApp(tk.Tk):
                 return
             try:
                 self.app_config = config_manager.delete_org(alias)
-                self.refresh_status()
+                self.reload_config()
                 self.log(f"環境 '{alias}' の設定を削除しました。")
                 existing_combo.configure(values=sorted(self.app_config.get("orgs", {})))
                 existing_alias.set(self.app_config.get("current_org", ""))
@@ -263,7 +231,7 @@ class MemetaApp(tk.Tk):
 
         existing_combo.bind("<<ComboboxSelected>>", load_existing)
         actions = ttk.Frame(existing)
-        actions.grid(row=4, column=0, columnspan=2, pady=(8, 0), sticky="ew")
+        actions.grid(row=3, column=0, columnspan=2, pady=(8, 0), sticky="ew")
         existing_save_button = ttk.Button(actions, text="設定を保存", command=save_existing)
         existing_save_button.pack(side="left", padx=(0, 5))
         existing_delete_button = ttk.Button(actions, text="❌ 選択した環境の設定を削除", command=delete_existing)
@@ -292,7 +260,7 @@ class MemetaApp(tk.Tk):
 
         def set_auth_controls(enabled: bool) -> None:
             state = "normal" if enabled else "disabled"
-            for widget in (new_alias, new_api, new_url, existing_combo, existing_api, existing_include, existing_exclude,
+            for widget in (new_alias, new_api, new_url, existing_combo, existing_api,
                            sandbox_checkbox, existing_save_button, existing_delete_button):
                 widget.configure(state=state if widget is not existing_combo else ("readonly" if enabled else "disabled"))
             login_button.configure(state=state)
@@ -351,7 +319,7 @@ class MemetaApp(tk.Tk):
                 self.log(f"【設定保存エラー】{error}")
                 messagebox.showerror("設定保存エラー", str(error), parent=dialog)
                 return
-            self.refresh_status()
+            self.reload_config()
             existing_combo.configure(values=sorted(self.app_config.get("orgs", {})))
             existing_alias.set(alias)
             load_existing()
@@ -372,7 +340,7 @@ class MemetaApp(tk.Tk):
         dialog = tk.Toplevel(self)
         dialog.title("Package.xml の作成")
         dialog.geometry("780x720")
-        dialog.minsize(680, 580)
+        dialog.minsize(680, 640)
         dialog.transient(self)
         dialog.grab_set()
         frame = ttk.Frame(dialog, padding=15)
@@ -389,18 +357,24 @@ class MemetaApp(tk.Tk):
         status = ttk.Label(frame, text="タイプを取得するか、直接編集して Package.xml を作成してください。",
                            foreground="#555555", wraplength=730)
         status.pack(anchor="w", pady=(0, 8))
+        busy_frame = ttk.Frame(frame)
+        busy_label = ttk.Label(busy_frame, foreground=BLUE, wraplength=720)
+        busy_label.pack(fill="x", pady=(0, 3))
+        busy_bar = ttk.Progressbar(busy_frame, mode="indeterminate")
+        busy_bar.pack(fill="x")
         columns = ttk.Frame(frame)
         columns.pack(fill="both", expand=True, pady=(0, 8))
         columns.columnconfigure(0, weight=1)
         columns.columnconfigure(1, weight=1)
+        columns.rowconfigure(0, weight=1)
         wildcard_box = ttk.LabelFrame(columns, text=" ✅ ワイルドカード (*) で取得するタイプ ", padding=8)
         wildcard_box.grid(row=0, column=0, padx=(0, 5), sticky="nsew")
-        wildcard_text = ScrolledText(wildcard_box, font=(FONT_FAMILY, 9))
+        wildcard_text = ScrolledText(wildcard_box, height=10, width=32, font=(FONT_FAMILY, 9))
         wildcard_text.pack(fill="both", expand=True)
         wildcard_text.insert("1.0", "\n".join(package_generator.DEFAULT_WILDCARD_TYPES))
         individual_box = ttk.LabelFrame(columns, text=" ⚠️ 固有名をスキャンするタイプ ", padding=8)
         individual_box.grid(row=0, column=1, padx=(5, 0), sticky="nsew")
-        individual_text = ScrolledText(individual_box, font=(FONT_FAMILY, 9))
+        individual_text = ScrolledText(individual_box, height=10, width=32, font=(FONT_FAMILY, 9))
         individual_text.pack(fill="both", expand=True)
         individual_text.insert("1.0", "\n".join(package_generator.DEFAULT_INDIVIDUAL_TYPES))
         compatibility_box = ttk.LabelFrame(frame, text=" 🔒 Salesforce CLI 互換性検査 ", padding=8)
@@ -428,25 +402,17 @@ class MemetaApp(tk.Tk):
                 compatibility_text.insert("1.0", "CLI未対応のメタデータ型は検出されませんでした。")
             compatibility_text.configure(state="disabled")
 
-        def filter_types(alias: str, wildcard: list[str], individual: list[str]) -> tuple[list[str], list[str]]:
-            org = self.app_config.get("orgs", {}).get(alias, {})
-            include = set(org.get("include_types", []))
-            exclude = set(org.get("exclude_types", []))
-            all_types = wildcard + individual
-            if include:
-                all_types = [item for item in all_types if item in include]
-            all_types = [item for item in all_types if item not in exclude]
-            return ([item for item in all_types if item not in package_generator.NON_WILDCARD_TYPES],
-                    [item for item in all_types if item in package_generator.NON_WILDCARD_TYPES])
-
         def fetch_types() -> None:
+            if loading.busy:
+                return
             alias = selected_org.get()
             if not alias:
                 messagebox.showerror("入力エラー", "対象環境を選択してください。", parent=dialog)
                 return
             api_version = self.app_config["orgs"][alias].get("api_version", "60.0")
-            fetch_button.configure(state="disabled")
+            loading.start(f"【{alias}】タイプ一覧と CLI 互換性を確認中...")
             status.configure(text=f"【{alias}】からメタデータタイプ一覧を取得中...", foreground=BLUE)
+            self.log(f"【タイプ一覧取得開始】{alias}")
 
             def worker() -> None:
                 try:
@@ -461,11 +427,16 @@ class MemetaApp(tk.Tk):
                     }
                 self.after(0, complete_fetch, alias, success, data)
 
-            threading.Thread(target=worker, daemon=True).start()
+            try:
+                threading.Thread(target=worker, daemon=True).start()
+            except RuntimeError as error:
+                loading.stop()
+                status.configure(text="一覧取得を開始できませんでした。", foreground=RED)
+                messagebox.showerror("実行エラー", str(error), parent=dialog)
 
         def complete_fetch(alias: str, success: bool, data: dict[str, Any]) -> None:
-            fetch_button.configure(state="normal")
-            wildcard, individual = filter_types(alias, data.get("wildcard_types", []), data.get("individual_types", []))
+            loading.stop()
+            wildcard, individual = data.get("wildcard_types", []), data.get("individual_types", [])
             wildcard_text.delete("1.0", "end")
             individual_text.delete("1.0", "end")
             wildcard_text.insert("1.0", "\n".join(wildcard))
@@ -493,6 +464,8 @@ class MemetaApp(tk.Tk):
                 self.log(f"【タイプ一覧の警告】{message}")
 
         def generate() -> None:
+            if loading.busy:
+                return
             alias = selected_org.get()
             wildcard = split_types(wildcard_text.get("1.0", "end"))
             individual = split_types(individual_text.get("1.0", "end"))
@@ -500,26 +473,34 @@ class MemetaApp(tk.Tk):
                 messagebox.showerror("入力エラー", "対象環境とメタデータタイプを指定してください。", parent=dialog)
                 return
             api_version = self.app_config["orgs"][alias].get("api_version", "60.0")
-            generate_button.configure(state="disabled")
+            official_map = dict(map_holder["official"])
+            loading.start(f"【{alias}】Package.xml の作成を準備中...")
             status.configure(text=f"【{alias}】の Package.xml を生成中（固有名スキャンを含む）...", foreground=BLUE)
+            self.log(f"【Package.xml 作成開始】{alias}")
 
             def worker() -> None:
                 try:
                     result = package_generator.generate_custom_package_xml(
-                        alias, wildcard, individual, api_version=api_version, official_map=map_holder["official"]
+                        alias, wildcard, individual, api_version=api_version, official_map=official_map,
+                        progress_callback=lambda phase: self.after(0, loading.set_phase, f"【{alias}】{phase}"),
                     )
                 except Exception as error:
                     result = False, f"Package.xml の生成中に例外が発生しました: {error}"
                 self.after(0, complete_generate, result)
 
-            threading.Thread(target=worker, daemon=True).start()
+            try:
+                threading.Thread(target=worker, daemon=True).start()
+            except RuntimeError as error:
+                loading.stop()
+                status.configure(text="Package.xml 作成を開始できませんでした。", foreground=RED)
+                messagebox.showerror("実行エラー", str(error), parent=dialog)
 
         def complete_generate(result: tuple[bool, str]) -> None:
             success, message = result
-            generate_button.configure(state="normal")
+            loading.stop()
             if success:
                 status.configure(text="【成功】Package.xml を作成しました。", foreground="#008800")
-                self.log(message)
+                self.log(message, level="warning" if "\n注意:" in message else "success")
                 messagebox.showinfo("Package.xml 作成完了", message, parent=dialog)
             else:
                 status.configure(text="【エラー】Package.xml の作成に失敗しました。", foreground=RED)
@@ -529,6 +510,31 @@ class MemetaApp(tk.Tk):
         fetch_button.configure(command=fetch_types)
         generate_button = ttk.Button(frame, text="📄 Package.xml を作成する", command=generate, style="Action.TButton")
         generate_button.pack(fill="x")
+
+        def set_package_busy(busy: bool) -> None:
+            self.package_running = busy
+            self.set_main_actions_enabled(not busy)
+
+        loading = DialogProgress(dialog, busy_frame, busy_label, busy_bar, columns,
+            [(org_combo, "readonly"), (fetch_button, "normal"), (generate_button, "normal"),
+             (wildcard_text, "normal"), (individual_text, "normal")], set_package_busy)
+
+        def close_package() -> None:
+            if loading.busy:
+                messagebox.showinfo("処理中", "一覧取得・Package.xml 作成が完了するまでお待ちください。", parent=dialog)
+                return
+            dialog.destroy()
+
+        def change_package_org(_event=None) -> None:
+            if loading.busy:
+                return
+            map_holder["official"] = {}
+            status.configure(text="対象環境を変更しました。入力中のタイプは維持しています。この環境の一覧も再取得できます。",
+                             foreground="#555555")
+            show_compatibility([], "対象環境の互換性は未確認です。一覧取得または作成時に検査します。")
+
+        org_combo.bind("<<ComboboxSelected>>", change_package_org)
+        dialog.protocol("WM_DELETE_WINDOW", close_package)
 
     # ---- Retrieve ----
     def open_retrieve_window(self) -> None:
@@ -577,7 +583,9 @@ class MemetaApp(tk.Tk):
 
     def retrieve_worker_wrapper(self, selected_orgs: list[str]) -> None:
         try:
-            self.run_retrieve_batch(selected_orgs)
+            # One worker owns the power request across all orgs and final file work.
+            with prevent_idle_sleep(self.log):
+                self.run_retrieve_batch(selected_orgs)
         except Exception as error:
             self.log(f"【予期しない Retrieve エラー】{error}")
             self.after(0, self.finish_retrieve_batch, 0, len(selected_orgs), self.cancel_event.is_set())
@@ -671,7 +679,9 @@ class MemetaApp(tk.Tk):
                        f"警告あり完了: {warning_count}\n取得対象0件: {empty_count}\n"
                        f"エラー: {total - success_count - warning_count - empty_count}")
         title = "中止完了" if cancelled else "一括取得完了"
-        self.log(f"【{title}】\n{summary}")
+        level = ("info" if cancelled else "error" if total - success_count - warning_count - empty_count > 0
+                 else "warning" if warning_count else "success" if success_count else "info")
+        self.log(f"【{title}】\n{summary}", level=level)
         if details:
             self.show_retrieve_details(title, summary, details)
         else:
@@ -684,9 +694,11 @@ class MemetaApp(tk.Tk):
         dialog.transient(self)
         ttk.Label(dialog, text=summary, padding=12).pack(anchor="w")
         ttk.Label(dialog, text="バックアップ差分・警告・エラーの詳細（選択してコピーできます）", padding=8).pack(anchor="w")
-        text = ScrolledText(dialog, wrap="word", padx=10, pady=10)
+        text = ScrolledText(dialog, wrap="word", padx=10, pady=10, bg=LOG_BG, fg=LOG_COLORS["info"],
+                            font=(FONT_FAMILY, 10), spacing1=2, spacing3=4)
         text.pack(fill="both", expand=True, padx=12)
-        text.insert("1.0", "\n\n".join(details))
+        configure_log_tags(text, FONT_FAMILY)
+        insert_details(text, details)
         text.configure(state="disabled")
         ttk.Button(dialog, text="閉じる", command=dialog.destroy).pack(pady=10)
 
@@ -701,6 +713,9 @@ class MemetaApp(tk.Tk):
         self.log("【中止要求】ユーザーによって処理の中止が要求されました。")
 
     def on_close(self) -> None:
+        if self.package_running:
+            messagebox.showinfo("処理中", "一覧取得・Package.xml 作成が完了してから終了してください。")
+            return
         if self.retrieve_running:
             if not messagebox.askyesno("終了確認", "取得処理を中止してアプリケーションを終了しますか？"):
                 return

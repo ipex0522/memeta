@@ -109,14 +109,18 @@ def upsert_org(alias: str, *, is_sandbox: bool, api_version: str,
 
 
 def update_org_settings(alias: str, *, api_version: str,
-                        include_types: list[str], exclude_types: list[str]) -> dict[str, Any]:
+                        include_types: list[str] | None = None,
+                        exclude_types: list[str] | None = None) -> dict[str, Any]:
     config = load_config()
     if alias not in config["orgs"]:
         raise ValueError(f"未登録の組織です: {alias}")
     org = config["orgs"][alias]
     org["api_version"] = api_version.strip() or "60.0"
-    org["include_types"] = _as_type_list(include_types)
-    org["exclude_types"] = _as_type_list(exclude_types)
+    # 旧 API 呼び出しとの互換性を維持。GUI で廃止したタイプ設定を暗黙に消さない。
+    if include_types is not None:
+        org["include_types"] = _as_type_list(include_types)
+    if exclude_types is not None:
+        org["exclude_types"] = _as_type_list(exclude_types)
     config["current_org"] = alias
     if not save_config(config):
         raise OSError("設定ファイルを保存できませんでした。")
