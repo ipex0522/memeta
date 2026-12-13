@@ -31,6 +31,7 @@ def _normalise_org(alias: str, source: Any, defaults: dict[str, Any]) -> dict[st
         "org_alias": str(source.get("org_alias", alias)).strip() or alias,
         "is_sandbox": bool(source.get("is_sandbox", False)),
         "api_version": str(source.get("api_version", defaults.get("api_version", "60.0"))).strip() or "60.0",
+        "username": str(source.get("username", "")).strip(),
         "include_types": _as_type_list(source.get("include_types", defaults.get("include_types", []))),
         "exclude_types": _as_type_list(source.get("exclude_types", defaults.get("exclude_types", []))),
     }
@@ -87,7 +88,8 @@ def save_config(config: dict[str, Any]) -> bool:
 
 def upsert_org(alias: str, *, is_sandbox: bool, api_version: str,
                include_types: list[str] | None = None,
-               exclude_types: list[str] | None = None) -> dict[str, Any]:
+               exclude_types: list[str] | None = None,
+               username: str | None = None) -> dict[str, Any]:
     alias = alias.strip()
     if not alias:
         raise ValueError("組織エイリアスを入力してください。")
@@ -99,6 +101,7 @@ def upsert_org(alias: str, *, is_sandbox: bool, api_version: str,
         "org_alias": alias,
         "is_sandbox": is_sandbox,
         "api_version": api_version.strip() or "60.0",
+        "username": (username if username is not None else str(existing.get("username", ""))).strip(),
         "include_types": _as_type_list(include_types if include_types is not None else existing.get("include_types", [])),
         "exclude_types": _as_type_list(exclude_types if exclude_types is not None else existing.get("exclude_types", [])),
     }
@@ -144,6 +147,55 @@ def set_current_org(alias: str) -> dict[str, Any]:
         raise ValueError(f"未登録の組織です: {alias}")
     config["current_org"] = alias
     if not save_config(config):
+        raise OSError("設定ファイルを保存できませんでした。")
+    return config
+
+
+def fetch_alias_usernames(timeout: float = 60.0) -> dict[str, str] | None:
+    """`sf alias list --json` から エイリアス→ユーザー名 の対応を得る。
+
+    CLI のローカル情報だけを読み、Salesforce へは接続しない。取得できない場合は None。
+    """
+    sf_path = shutil.which("sf")
+    if not sf_path:
+        return None
+    try:
+        result = subprocess.run([os.path.abspath(sf_path), "alias", "list", "--json"], capture_output=True,
+                                text=True, encoding="utf-8", errors="replace", check=False,
+                                timeout=timeout, creationflags=_creation_flags())
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return parse_alias_list(result.stdout)
+
+
+def parse_alias_list(output: str) -> dict[str, str] | None:
+    try:
+        data = json.loads(output)
+    except (TypeError, json.JSONDecodeError):
+        return None
+    entries = data.get("result") if isinstance(data, dict) else None
+    if not isinstance(entries, list):
+        return None
+    usernames: dict[str, str] = {}
+    for entry in entries:
+        if isinstance(entry, dict):
+            alias = str(entry.get("alias", "")).strip()
+            value = str(entry.get("value", "")).strip()
+            if alias and value:
+                usernames[alias] = value
+    return usernames
+
+
+def sync_usernames(usernames: dict[str, str]) -> dict[str, Any]:
+    """登録済み環境のユーザー名を CLI の対応表で更新する。CLI に無い環境は前回値を保持。"""
+    config = load_config()
+    changed = False
+    for alias, org in config["orgs"].items():
+        username = usernames.get(alias, "")
+        if username and org.get("username") != username:
+            org["username"] = username
+            changed = True
+    if changed and not save_config(config):
         raise OSError("設定ファイルを保存できませんでした。")
     return config
 
