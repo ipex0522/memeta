@@ -104,3 +104,23 @@ class DialogProgress:
         for widget, state in self.controls:
             widget.configure(state=state)
         self.on_busy(False)
+
+
+UNKNOWN_USERNAME = "ユーザー名不明"
+
+
+def org_label(alias: str, username: str = "") -> str:
+    """環境名とログインユーザー名を、プルダウン・チェック欄・ログ共通の表記にする。"""
+    return f"{alias} ｜ {username or UNKNOWN_USERNAME}"
+
+
+def org_label_map(orgs: dict) -> dict[str, str]:
+    """表示用ラベル → 環境名。環境名順に並べ、内部処理では環境名だけを使う。"""
+    return {org_label(alias, str((orgs.get(alias) or {}).get("username", ""))): alias for alias in sorted(orgs)}
+
+
+def combo_width_chars(font, labels, minimum: int = 24, maximum: int = 90) -> int:
+    """長いユーザー名でも欠けないよう、実フォントで測った文字幅を Combobox の width に換算する。"""
+    unit = max(1, font.measure("0"))
+    widest = max((font.measure(label) for label in labels), default=0)
+    return max(minimum, min(maximum, -(-widest // unit) + 3))

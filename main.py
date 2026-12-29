@@ -4,6 +4,7 @@ from __future__ import annotations
 import datetime as dt
 import threading
 import tkinter as tk
+import tkinter.font as tkfont
 from pathlib import Path
 from tkinter import messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
@@ -13,7 +14,8 @@ import config_manager
 import metadata_fetcher
 import package_generator
 from power_management import prevent_idle_sleep
-from ui_helpers import DialogProgress, LOG_COLORS, LOG_LABELS, configure_log_tags, insert_details, log_level
+from ui_helpers import (DialogProgress, LOG_COLORS, LOG_LABELS, UNKNOWN_USERNAME, combo_width_chars,
+                        configure_log_tags, insert_details, log_level, org_label, org_label_map)
 
 FONT_FAMILY = "BIZ UDPGothic"
 BLUE = "#1589EE"
@@ -40,6 +42,7 @@ class MemetaApp(tk.Tk):
         self._build_widgets()
         self.reload_config()
         self.log("Memeta を起動しました。")
+        self.refresh_usernames()
         self.protocol("WM_DELETE_WINDOW", self.on_close)
 
     def _build_widgets(self) -> None:
@@ -134,6 +137,62 @@ class MemetaApp(tk.Tk):
     def reload_config(self) -> None:
         self.app_config = config_manager.load_config()
 
+    def org_display(self, alias: str) -> str:
+        username = str(self.app_config.get("orgs", {}).get(alias, {}).get("username", ""))
+        return org_label(alias, username)
+
+    def refresh_usernames(self) -> None:
+        """sf CLI の起動は数秒かかるため、ユーザー名の更新はバックグラウンドで行う。"""
+        def worker() -> None:
+            usernames = config_manager.fetch_alias_usernames()
+            if usernames is None:
+                return
+            try:
+                self.after(0, self.apply_usernames, usernames)
+            except (RuntimeError, tk.TclError):
+                pass  # 取得中にアプリが閉じられた。
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def apply_usernames(self, usernames: dict[str, str]) -> None:
+        try:
+            self.app_config = config_manager.sync_usernames(usernames)
+        except OSError as error:
+            self.log(f"【注意】ユーザー名を設定へ保存できませんでした: {error}")
+
+    def fit_combo(self, combo: ttk.Combobox, labels) -> None:
+        """入力欄は画面に収まる幅まで広げ、それでも収まらない長いユーザー名は一覧側だけ広げて全文を表示する。"""
+        style = ttk.Style(self)
+        try:
+            font = tkfont.Font(font=style.lookup("TCombobox", "font") or (FONT_FAMILY, 10))
+        except tk.TclError:
+            font = tkfont.nametofont("TkDefaultFont")
+        combo.configure(width=combo_width_chars(font, labels, maximum=70))
+        style_name = f"Org{id(combo)}.TCombobox"
+        combo.configure(style=style_name)
+
+        def widen_popdown() -> None:
+            values = combo.cget("values")
+            widest = max((font.measure(str(value)) for value in values), default=0) + 40  # 余白とスクロールバー
+            room = combo.winfo_screenwidth() - combo.winfo_rootx() - 10
+            extra = max(0, min(widest, room) - combo.winfo_width())
+            style.configure(style_name, postoffset=(0, 0, extra, 0))
+
+        combo.configure(postcommand=widen_popdown)
+
+    @staticmethod
+    def fit_dialog_width(dialog: tk.Toplevel) -> None:
+        """中身の要求幅が初期サイズを超える場合だけ横幅を広げる。"""
+        dialog.update_idletasks()
+        needed = dialog.winfo_reqwidth()
+        width, height = dialog.winfo_width(), dialog.winfo_height()
+        if width <= 1:
+            width, height = (int(v) for v in dialog.geometry().split("+")[0].split("x"))
+        if needed > width:
+            limit = dialog.winfo_screenwidth() - 40
+            dialog.geometry(f"{min(needed, limit)}x{height}")
+            dialog.minsize(min(needed, limit), dialog.minsize()[1])
+
     def set_main_actions_enabled(self, enabled: bool) -> None:
         state = "normal" if enabled else "disabled"
         self.config_button.configure(state=state)
@@ -181,22 +240,41 @@ class MemetaApp(tk.Tk):
         existing.pack(fill="x", pady=(0, 12))
         ttk.Label(existing, text="対象環境").grid(row=0, column=0, sticky="w", pady=3)
         existing_alias = tk.StringVar(value=self.app_config.get("current_org", ""))
-        existing_combo = ttk.Combobox(existing, textvariable=existing_alias, state="readonly", values=sorted(self.app_config.get("orgs", {})))
+        existing_label = tk.StringVar()
+        existing_labels: dict[str, str] = {}
+        existing_combo = ttk.Combobox(existing, textvariable=existing_label, state="readonly")
         existing_combo.grid(row=0, column=1, sticky="ew", padx=(10, 0), pady=3)
         existing.columnconfigure(1, weight=1)
-        ttk.Label(existing, text="API バージョン").grid(row=1, column=0, sticky="w", pady=3)
+        ttk.Label(existing, text="ログインユーザー").grid(row=1, column=0, sticky="w", pady=3)
+        existing_user = tk.StringVar()
+        # 長いユーザー名も全体を確認・コピーできるよう、読み取り専用の入力欄で表示する。
+        ttk.Entry(existing, textvariable=existing_user, state="readonly").grid(
+            row=1, column=1, sticky="ew", padx=(10, 0), pady=3)
+        ttk.Label(existing, text="API バージョン").grid(row=2, column=0, sticky="w", pady=3)
         existing_api = ttk.Entry(existing)
-        existing_api.grid(row=1, column=1, sticky="ew", padx=(10, 0), pady=3)
+        existing_api.grid(row=2, column=1, sticky="ew", padx=(10, 0), pady=3)
         ttk.Label(existing, text="取得するメタデータタイプは package.xml 作成画面で指定します。",
-                  foreground="#64748B").grid(row=2, column=0, columnspan=2, sticky="w", pady=(6, 0))
+                  foreground="#64748B").grid(row=3, column=0, columnspan=2, sticky="w", pady=(6, 0))
+
+        def refresh_existing_choices() -> None:
+            existing_labels.clear()
+            existing_labels.update(org_label_map(self.app_config.get("orgs", {})))
+            existing_combo.configure(values=list(existing_labels))
+            self.fit_combo(existing_combo, existing_labels)
+            alias = existing_alias.get()
+            existing_label.set(self.org_display(alias) if alias in self.app_config.get("orgs", {}) else "")
 
         def load_existing(_event: tk.Event | None = None) -> None:
+            if _event is not None:
+                existing_alias.set(existing_labels.get(existing_label.get(), ""))
             alias = existing_alias.get()
             org = self.app_config.get("orgs", {}).get(alias)
             existing_api.configure(state="normal")
             existing_api.delete(0, "end")
+            existing_user.set("")
             if not org:
                 return
+            existing_user.set(org.get("username") or f"{UNKNOWN_USERNAME}（再認証すると取得されます）")
             existing_api.insert(0, org.get("api_version", "60.0"))
 
         def save_existing() -> None:
@@ -223,19 +301,20 @@ class MemetaApp(tk.Tk):
                 self.app_config = config_manager.delete_org(alias)
                 self.reload_config()
                 self.log(f"環境 '{alias}' の設定を削除しました。")
-                existing_combo.configure(values=sorted(self.app_config.get("orgs", {})))
                 existing_alias.set(self.app_config.get("current_org", ""))
+                refresh_existing_choices()
                 load_existing()
             except OSError as error:
                 messagebox.showerror("設定エラー", str(error), parent=dialog)
 
         existing_combo.bind("<<ComboboxSelected>>", load_existing)
         actions = ttk.Frame(existing)
-        actions.grid(row=3, column=0, columnspan=2, pady=(8, 0), sticky="ew")
+        actions.grid(row=4, column=0, columnspan=2, pady=(8, 0), sticky="ew")
         existing_save_button = ttk.Button(actions, text="設定を保存", command=save_existing)
         existing_save_button.pack(side="left", padx=(0, 5))
         existing_delete_button = ttk.Button(actions, text="❌ 選択した環境の設定を削除", command=delete_existing)
         existing_delete_button.pack(side="left")
+        refresh_existing_choices()
         load_existing()
 
         new = ttk.LabelFrame(frame, text=" ＋ 新規環境の追加・OAuth 認証 ", padding=12)
@@ -292,11 +371,16 @@ class MemetaApp(tk.Tk):
                     result = config_manager.authenticate_org(alias, is_sandbox=is_sandbox, instance_url=url)
                 except Exception as error:  # UI を必ず復帰させる。
                     result = (False, f"OAuth 認証の実行中に例外が発生しました: {error}")
-                self.after(0, complete_auth, alias, api_version, is_sandbox, result)
+                username = None
+                if result[0]:
+                    usernames = config_manager.fetch_alias_usernames()
+                    username = (usernames or {}).get(alias) or None
+                self.after(0, complete_auth, alias, api_version, is_sandbox, result, username)
 
             threading.Thread(target=worker, daemon=True).start()
 
-        def complete_auth(alias: str, api_version: str, is_sandbox: bool, result: tuple[bool, str]) -> None:
+        def complete_auth(alias: str, api_version: str, is_sandbox: bool, result: tuple[bool, str],
+                          username: str | None = None) -> None:
             nonlocal auth_in_progress
             success, detail = result
             auth_in_progress = False
@@ -314,22 +398,25 @@ class MemetaApp(tk.Tk):
                     alias, is_sandbox=is_sandbox, api_version=api_version,
                     include_types=existing_org.get("include_types", []),
                     exclude_types=existing_org.get("exclude_types", []),
+                    username=username,
                 )
             except (OSError, ValueError) as error:
                 self.log(f"【設定保存エラー】{error}")
                 messagebox.showerror("設定保存エラー", str(error), parent=dialog)
                 return
             self.reload_config()
-            existing_combo.configure(values=sorted(self.app_config.get("orgs", {})))
             existing_alias.set(alias)
+            refresh_existing_choices()
             load_existing()
+            self.fit_dialog_width(dialog)
             new_alias.delete(0, "end")
-            self.log(f"【OAuth 成功】組織 '{alias}' を認証し、設定に追加しました。\n{detail}")
+            self.log(f"【OAuth 成功】組織 '{self.org_display(alias)}' を認証し、設定に追加しました。\n{detail}")
             messagebox.showinfo("OAuth 認証成功", f"組織 '{alias}' の認証に成功しました。", parent=dialog)
 
         login_button = ttk.Button(new, text="新規環境としてログイン認証を実行", command=start_auth, style="Action.TButton")
         login_button.grid(row=7, column=0, columnspan=2, sticky="ew", pady=(8, 0))
         ttk.Button(frame, text="閉じる", command=close_dialog).pack(fill="x", pady=(2, 0))
+        self.fit_dialog_width(dialog)
 
     # ---- package.xml ----
     def open_package_window(self) -> None:
@@ -350,10 +437,14 @@ class MemetaApp(tk.Tk):
         top.pack(fill="x", pady=(0, 8))
         ttk.Label(top, text="対象接続環境:", font=(FONT_FAMILY, 10, "bold")).pack(side="left", padx=(0, 8))
         selected_org = tk.StringVar(value=self.app_config.get("current_org", ""))
-        org_combo = ttk.Combobox(top, textvariable=selected_org, state="readonly", values=sorted(orgs), width=24)
-        org_combo.pack(side="left")
+        package_labels = org_label_map(orgs)
+        selected_label = tk.StringVar(value=self.org_display(selected_org.get()) if selected_org.get() in orgs else "")
         fetch_button = ttk.Button(top, text="🔍 メタデータタイプ一覧を取得")
-        fetch_button.pack(side="left", padx=10)
+        fetch_button.pack(side="right", padx=(10, 0))
+        # ボタンを右端に固定し、残りの横幅を環境（ユーザー名つき）の表示に使う。
+        org_combo = ttk.Combobox(top, textvariable=selected_label, state="readonly", values=list(package_labels))
+        self.fit_combo(org_combo, package_labels)
+        org_combo.pack(side="left", fill="x", expand=True)
         status = ttk.Label(frame, text="タイプを取得するか、直接編集して Package.xml を作成してください。",
                            foreground="#555555", wraplength=730)
         status.pack(anchor="w", pady=(0, 8))
@@ -528,6 +619,7 @@ class MemetaApp(tk.Tk):
         def change_package_org(_event=None) -> None:
             if loading.busy:
                 return
+            selected_org.set(package_labels.get(selected_label.get(), ""))
             map_holder["official"] = {}
             status.configure(text="対象環境を変更しました。入力中のタイプは維持しています。この環境の一覧も再取得できます。",
                              foreground="#555555")
@@ -535,6 +627,7 @@ class MemetaApp(tk.Tk):
 
         org_combo.bind("<<ComboboxSelected>>", change_package_org)
         dialog.protocol("WM_DELETE_WINDOW", close_package)
+        self.fit_dialog_width(dialog)
 
     # ---- Retrieve ----
     def open_retrieve_window(self) -> None:
@@ -544,8 +637,7 @@ class MemetaApp(tk.Tk):
             return
         dialog = tk.Toplevel(self)
         dialog.title("メタデータ取得 (Retrieve)")
-        dialog.geometry("540x430")
-        dialog.resizable(False, False)
+        dialog.minsize(540, 300)
         dialog.transient(self)
         dialog.grab_set()
         frame = ttk.Frame(dialog, padding=20)
@@ -555,10 +647,16 @@ class MemetaApp(tk.Tk):
         choices.pack(fill="x", pady=(0, 15))
         variables: dict[str, tk.BooleanVar] = {}
         current = self.app_config.get("current_org", "")
+        # ユーザー名は長いので 1 行 1 環境にし、環境名とユーザー名を列でそろえる。
+        choices.columnconfigure(1, weight=1)
         for index, alias in enumerate(sorted(orgs)):
             variable = tk.BooleanVar(value=alias == current)
             variables[alias] = variable
-            ttk.Checkbutton(choices, text=alias, variable=variable).grid(row=index // 2, column=index % 2, sticky="w", padx=15, pady=5)
+            ttk.Checkbutton(choices, text=alias, variable=variable).grid(row=index, column=0, sticky="w", padx=(5, 15), pady=4)
+            username = str(orgs[alias].get("username", "")) or UNKNOWN_USERNAME
+            user_label = ttk.Label(choices, text=username, foreground="#64748B", cursor="hand2")
+            user_label.grid(row=index, column=1, sticky="w", pady=4)
+            user_label.bind("<Button-1>", lambda _event, v=variable: v.set(not v.get()))
         ttk.Label(frame, text="各環境の data/<環境名>/package.xml を使い、取得結果を世代バックアップします。", foreground="#555555").pack(anchor="w", pady=(0, 15))
 
         def start() -> None:
@@ -570,6 +668,8 @@ class MemetaApp(tk.Tk):
             self.start_retrieve_batch(selected)
 
         ttk.Button(frame, text="🚀 メタデータ取得を開始する", command=start, style="Action.TButton").pack(fill="x")
+        dialog.update_idletasks()
+        dialog.geometry(f"{max(540, dialog.winfo_reqwidth())}x{dialog.winfo_reqheight()}")
 
     def start_retrieve_batch(self, selected_orgs: list[str]) -> None:
         if self.retrieve_running:
@@ -578,7 +678,7 @@ class MemetaApp(tk.Tk):
         self.cancel_event.clear()
         self.set_main_actions_enabled(False)
         self.show_progress(f"[0/{len(selected_orgs)}] メタデータ取得を準備中...")
-        self.log(f"【一括メタデータ取得開始】対象環境: {', '.join(selected_orgs)}")
+        self.log(f"【一括メタデータ取得開始】対象環境: {', '.join(self.org_display(alias) for alias in selected_orgs)}")
         threading.Thread(target=self.retrieve_worker_wrapper, args=(selected_orgs,), daemon=True).start()
 
     def retrieve_worker_wrapper(self, selected_orgs: list[str]) -> None:
@@ -602,7 +702,7 @@ class MemetaApp(tk.Tk):
             org = self.app_config.get("orgs", {}).get(alias, {})
             api_version = org.get("api_version", "60.0")
             manifest = Path(__file__).resolve().parent / "data" / alias / "package.xml"
-            self.log(f"--- 【環境 {index}/{total}: {alias}】メタデータ取得を開始します ---")
+            self.log(f"--- 【環境 {index}/{total}: {self.org_display(alias)}】メタデータ取得を開始します ---")
             if not manifest.exists():
                 self.log(f"【エラー】{alias} の package.xml が見つかりません: {manifest}")
                 details.append(f"【エラー: {alias}】package.xml が見つかりません: {manifest}")
